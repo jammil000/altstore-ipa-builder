@@ -55,11 +55,9 @@ jobs:
           print(f"Inserted X-Apple-I-SRL-NO header in {inserted} places.")
           PY
 
-      - name: Apply AltStore PR #1929 (-29004 fix) and DatabaseManager launch fix
+      - name: Apply DatabaseManager launch fix and clean duplicate AltSign-Dynamic
         working-directory: altstore-src
         run: |
-          curl -fsSL https://github.com/altstoreio/AltStore/pull/1929.diff | git apply
-
           python3 - <<'PY'
           from pathlib import Path
 
@@ -118,7 +116,7 @@ jobs:
         run: |
           APP_PATH="$PWD/build-ios/Build/Products/Release-iphoneos/AltStore.app"
 
-          for token in "X-Apple-Client-App-Name" "X-Apple-I-Client-Bundle-Id" "X-Apple-I-SRL-NO" "MacBookPro17,1" "CFNetwork/3896"; do
+          for token in "X-Apple-Client-App-Name" "X-Apple-I-Client-Bundle-Id" "X-Apple-I-SRL-NO" "Mac16,6" "CFNetwork/3896"; do
             if ! grep -raq "$token" "$APP_PATH"; then
               echo "ERROR: '$token' missing in compiled AltStore.app!"
               exit 1
