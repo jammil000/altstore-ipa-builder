@@ -1,0 +1,164 @@
+name: Build Patched AltStore.ipa
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-altstore-ipa:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Select latest available Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Selecting: $LATEST_XCODE"
+          sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Clone AltStore (classic) and submodules
+        run: |
+          git clone https://github.com/altstoreio/AltStore.git altstore-src
+          cd altstore-src
+          git checkout classic
+          git submodule update --init --recursive
+
+      - name: Apply AltSign PR #68 (-20970 fix) + X-Apple-I-SRL-NO
+        working-directory: altstore-src
+        run: |
+          (
+            cd Dependencies/AltSign
+            git fetch origin pull/68/head:pr-68
+            git switch pr-68
+            git submodule update --init --recursive
+          )
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          auth_file = Path("Dependencies/AltSign/AltSign/Sources/ALTAppleAPI+Authentication.swift")
+          lines = auth_file.read_text(encoding="utf-8").splitlines(keepends=True)
+          new_lines = []
+          inserted = 0
+          for line in lines:
+              new_lines.append(line)
+              if '"X-Apple-Client-App-Name": "Xcode",' in line:
+                  indent = line[:len(line) - len(line.lstrip())]
+                  new_lines.append(f'{indent}"X-Apple-I-SRL-NO": "C02000000000",\n')
+                  inserted += 1
+          if inserted != 2:
+              raise SystemExit(f"Unexpected X-Apple-I-SRL-NO insertion count: {inserted} (expected 2)")
+          auth_file.write_text("".join(new_lines), encoding="utf-8")
+          print(f"Inserted X-Apple-I-SRL-NO header in {inserted} places.")
+          PY
+
+      - name: Apply AltStore PR #1929 (-29004 fix) and DatabaseManager launch fix
+        working-directory: altstore-src
+        run: |
+          curl -fsSL https://github.com/altstoreio/AltStore/pull/1929.diff | git apply
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          db_file = Path("AltStoreCore/Model/DatabaseManager.swift")
+          content = db_file.read_text(encoding="utf-8")
+          old_guard = "guard UserDefaults.shared.requiresAppGroupMigration && Bundle.main.altstoreAppGroup != nil else { return completion(.success(())) }"
+          new_guard = "guard UserDefaults.shared.requiresAppGroupMigration && Bundle.main.altstoreAppGroup != nil && FileManager.default.altstoreSharedDirectory != nil else { return completion(.success(())) }"
+          if old_guard not in content:
+              raise SystemExit("Expected guard line not found in DatabaseManager.swift")
+          db_file.write_text(content.replace(old_guard, new_guard, 1), encoding="utf-8")
+          print("Patched DatabaseManager.swift OK.")
+          PY
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          pbx = Path("AltStore.xcodeproj/project.pbxproj")
+          lines = pbx.read_text(encoding="utf-8").splitlines(keepends=True)
+          targets_to_remove = (
+              "BF088D352501A821008082D9 /* AltSign-Dynamic */,",
+              "D52DD35D2AAA89A600A7F2B6 /* AltSign-Dynamic */,",
+          )
+          new_lines = [l for l in lines if not any(t in l for t in targets_to_remove)]
+          removed = len(lines) - len(new_lines)
+          if removed > 0:
+              pbx.write_text("".join(new_lines), encoding="utf-8")
+              print(f"Removed {removed} duplicate AltSign-Dynamic lines.")
+          PY
+
+      - name: Repack Dependencies/libcurl/libcurl.a for arm64
+        working-directory: altstore-src
+        run: |
+          rm -rf o thin.a
+          mkdir o
+          lipo Dependencies/libcurl/libcurl.a -thin arm64 -output thin.a
+          (cd o && ar -x ../thin.a && chmod 644 *.o)
+          libtool -static -o Dependencies/libcurl/libcurl.a o/*.o
+          rm -rf o thin.a
+
+      - name: Build AltStore.app (iOS Release, unsigned)
+        working-directory: altstore-src
+        run: |
+          xcodebuild \
+            -workspace AltStore.xcworkspace \
+            -scheme AltStore \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-ios \
+            IPHONEOS_DEPLOYMENT_TARGET=17.4 \
+            CODE_SIGNING_ALLOWED=NO \
+            WARNINGS_AS_ERRORS=-Werror=pointer-arith \
+            build
+
+      - name: Verify patches in compiled AltStore.app and package AltStore.ipa
+        working-directory: altstore-src
+        run: |
+          APP_PATH="$PWD/build-ios/Build/Products/Release-iphoneos/AltStore.app"
+
+          for token in "X-Apple-Client-App-Name" "X-Apple-I-Client-Bundle-Id" "X-Apple-I-SRL-NO" "MacBookPro17,1" "CFNetwork/3896"; do
+            if ! grep -raq "$token" "$APP_PATH"; then
+              echo "ERROR: '$token' missing in compiled AltStore.app!"
+              exit 1
+            fi
+          done
+          echo "Verified all patch tokens are present in compiled AltStore.app!"
+
+          # Set version to 2.3.4 (76) so AltStore won't prompt to downgrade to unpatched 2.3.4
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.3.4" "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 76" "$APP_PATH/Info.plist"
+
+          shopt -s nullglob
+          for appex in "$APP_PATH"/PlugIns/*.appex; do
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.3.4" "$appex/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 76" "$appex/Info.plist"
+          done
+
+          for fw in "$APP_PATH"/Frameworks/*; do
+            codesign -f -s - "$fw"
+          done
+
+          if [[ -d "$APP_PATH/PlugIns/AltWidgetExtension.appex" ]]; then
+            codesign -f -s - \
+              --entitlements "$PWD/AltWidget/AltWidgetExtension.entitlements" \
+              "$APP_PATH/PlugIns/AltWidgetExtension.appex"
+          fi
+
+          codesign -f -s - \
+            --entitlements "$PWD/AltStore/AltStore.entitlements" \
+            "$APP_PATH"
+
+          rm -rf Payload ../out
+          mkdir -p Payload ../out
+          ditto "$APP_PATH" Payload/AltStore.app
+          zip -qry ../out/AltStore-2.3.4-patched.ipa Payload
+          ls -lh ../out/AltStore-2.3.4-patched.ipa
+
+      - name: Upload AltStore-2.3.4-patched.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AltStore-2.3.4-patched
+          path: out/AltStore-2.3.4-patched.ipa
+          retention-days: 14
